@@ -5,7 +5,8 @@ PitchShifter — Windows and Linux
 - Shift pitch by semitones (±24) or tones (±12)
 - Raise/lower volume in dB or auto-normalize loudness, with a peak limiter
   so boosted audio never clips
-- Export WAV/MP3 (audio) or MP4 (video remux with shifted audio)
+- Export in the same format as the input: audio keeps its cover art and tags,
+  video keeps its picture and subtitles
 
 Install in venv:
     python -m pip install --upgrade pip setuptools wheel
@@ -57,6 +58,17 @@ SUPPORTED_VIDEO_EXTS = {".mp4", ".mov", ".mkv"}
 
 # Formats libsndfile can decode directly; everything else goes through ffmpeg
 _DIRECT_DECODE_EXTS = {".wav", ".flac", ".ogg"}
+
+# ffmpeg encoder settings per audio output format (.wav is written directly)
+_AUDIO_ENCODERS = {
+    ".mp3": ["-c:a", "libmp3lame", "-q:a", "2"],
+    ".m4a": ["-c:a", "aac", "-b:a", "256k"],
+    ".aac": ["-c:a", "aac", "-b:a", "256k"],
+    ".ogg": ["-c:a", "libvorbis", "-q:a", "6"],
+    ".flac": ["-c:a", "flac"],
+}
+# Audio formats where ffmpeg can copy the embedded cover art
+_COVER_ART_EXTS = {".mp3", ".m4a", ".flac"}
 
 MAX_SHIFT_SEMITONES = 24
 
@@ -120,6 +132,17 @@ def run_ffmpeg(args: list[str], action: str) -> None:
         raise RuntimeError(
             f"ffmpeg {action} failed:\n" + proc.stderr.decode(errors="ignore")
         )
+
+
+def export_format(in_path: str) -> tuple[str, str]:
+    """Suffix and save-dialog filter for exporting a file: its own format first."""
+    ext = os.path.splitext(in_path)[1].lower()
+    if ext in SUPPORTED_VIDEO_EXTS:
+        kind, others = "Video", [".mp4"]
+    else:
+        kind, others = "Audio", [".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"]
+    patterns = [ext] + [e for e in others if e != ext]
+    return ext, f"{kind} ({' '.join('*' + e for e in patterns)})"
 
 
 def _db_to_amp(db: float) -> float:
@@ -345,25 +368,27 @@ class ProcessorThread(QThread):
         self.progressed.emit(70)
 
         out_ext = os.path.splitext(out_audio_path)[1].lower()
-        if out_ext == ".mp3":
-            fd, tmp_path = tempfile.mkstemp(suffix=".wav")
-            os.close(fd)
-            try:
-                sf.write(tmp_path, Y, sr)
-                run_ffmpeg(
-                    ["-y", "-i", tmp_path, "-codec:a", "libmp3lame", "-q:a", "2",
-                     out_audio_path],
-                    "encode mp3",
-                )
-            finally:
-                os.remove(tmp_path)
-        else:
-            if out_ext != ".wav":
-                out_audio_path = out_audio_path + ".wav"
-                self.cfg.out_path = out_audio_path
+        if out_ext == ".wav":
             sf.write(out_audio_path, Y, sr)
+        else:
+            self._encode_audio(Y, sr, in_audio_path, out_audio_path, out_ext)
 
         self.progressed.emit(90)
+
+    def _encode_audio(
+        self, Y: np.ndarray, sr: int, in_path: str, out_path: str, out_ext: str
+    ) -> None:
+        """Encode with ffmpeg, taking tags and cover art from the input file."""
+        fd, tmp_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        try:
+            sf.write(tmp_path, Y, sr)
+            args = ["-y", "-i", tmp_path, "-i", in_path, "-map", "0:a", "-map_metadata", "1"]
+            if out_ext in _COVER_ART_EXTS:
+                args += ["-map", "1:v?", "-c:v", "copy", "-disposition:v", "attached_pic"]
+            run_ffmpeg([*args, *_AUDIO_ENCODERS[out_ext], out_path], "encode audio")
+        finally:
+            os.remove(tmp_path)
 
     def _process_video(self) -> None:
         self.progressed.emit(12)
@@ -385,15 +410,18 @@ class ProcessorThread(QThread):
             self._process_audio(temp_audio, temp_shifted)
             self.progressed.emit(70)
 
-            # 3) Mux back shifted audio with original video stream (copy video)
-            if not out_path.lower().endswith(".mp4"):
-                out_path = out_path + ".mp4"
-                self.cfg.out_path = out_path
-
+            # 3) Mux the shifted audio back with the original streams
+            in_ext = os.path.splitext(in_path)[1].lower()
+            out_ext = os.path.splitext(out_path)[1].lower()
+            maps = ["-map", "0:v:0", "-map", "1:a:0"]
+            if out_ext == in_ext:
+                # Same container, so everything besides the audio fits as it is
+                maps = ["-map", "0:v", "-map", "1:a:0", "-map", "0:s?"]
+                if out_ext == ".mkv":
+                    maps += ["-map", "0:t?"]  # fonts used by styled subtitles
             run_ffmpeg(
-                ["-y", "-i", in_path, "-i", temp_shifted,
-                 "-c:v", "copy", "-map", "0:v:0", "-map", "1:a:0",
-                 "-shortest", "-c:a", "aac", out_path],
+                ["-y", "-i", in_path, "-i", temp_shifted, *maps,
+                 "-c", "copy", "-c:a", "aac", "-b:a", "256k", out_path],
                 "mux",
             )
             self.progressed.emit(95)
@@ -427,16 +455,19 @@ _ARROW_UP = _asset_url("arrow-up.svg")
 #  - the Qt color scheme is forced to Dark where supported (title bar)
 # ---------------------------------------------------------------------------
 
-C_BG = "#0a0f1e"          # window background
-C_CARD = "#0f172a"        # card / input background
-C_CARD_2 = "#111c33"      # slightly lighter card
-C_BORDER = "#24324d"      # subtle borders
-C_TEXT = "#e8f2ff"        # main text
-C_SUB = "#8aa3c4"         # secondary text
-C_MUTED = "#5b7294"       # muted text
-C_ACCENT = "#38bdf8"      # cyan
-C_ACCENT_2 = "#a855f7"    # purple
-C_DISABLED = "#64748b"
+C_BG = "#110d0f"          # window background
+C_CARD = "#1a1417"        # card / input background
+C_CARD_2 = "#231b1f"      # raised surfaces
+C_BORDER = "#3d2f35"      # subtle borders
+C_TEXT = "#f8f1f3"        # main text
+C_SUB = "#bdaab0"         # secondary text
+C_MUTED = "#97838a"       # muted text
+C_DISABLED = "#77666c"
+C_INK = "#0a0a10"         # text on the accent, same as the icon's wave
+# The icon's gradient, and its midpoint for places that need one flat color
+C_PINK = "#ff4fb0"
+C_ORANGE = "#ff9a5c"
+C_ACCENT = "#ff7586"
 
 STYLESHEET = f"""
 QWidget {{
@@ -464,18 +495,6 @@ QWidget {{
     color: {C_SUB};
     background: transparent;
 }}
-#topRightTag {{
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 2px;
-    color: {C_MUTED};
-    background: transparent;
-}}
-#topRightHint {{
-    font-size: 11px;
-    color: {C_MUTED};
-    background: transparent;
-}}
 
 /* --- drop zone ------------------------------------------------------- */
 #dropZone {{
@@ -489,13 +508,12 @@ QWidget {{
 }}
 #dropZone[dragOver="true"] {{
     border: 2px dashed {C_ACCENT};
-    background-color: rgba(56, 189, 248, 0.10);
+    background-color: rgba(255, 117, 134, 0.10);
 }}
 #dropZone[loaded="true"] {{
     border: 2px solid {C_BORDER};
 }}
 #dropIcon {{
-    font-size: 30px;
     background: transparent;
 }}
 #dropTitle {{
@@ -514,11 +532,7 @@ QWidget {{
 QFrame[class="card"] {{
     border: 1px solid {C_BORDER};
     border-radius: 16px;
-    background: qlineargradient(
-        x1:0, y1:0, x2:1, y2:1,
-        stop:0 {C_CARD_2},
-        stop:1 {C_CARD}
-    );
+    background-color: {C_CARD};
 }}
 #sectionLabel {{
     font-weight: 600;
@@ -553,7 +567,7 @@ QPushButton {{
 }}
 QPushButton:hover {{
     border-color: {C_ACCENT};
-    background-color: #16233f;
+    background-color: #2d2328;
 }}
 QPushButton:pressed {{
     background-color: {C_CARD};
@@ -566,23 +580,23 @@ QPushButton:disabled {{
 QPushButton#primaryButton {{
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:1,
-        stop:0 {C_ACCENT}, stop:1 {C_ACCENT_2}
+        stop:0 {C_PINK}, stop:1 {C_ORANGE}
     );
     border: none;
-    color: #06121f;
+    color: {C_INK};
     font-weight: 700;
     padding: 10px 26px;
 }}
 QPushButton#primaryButton:hover {{
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:1,
-        stop:0 #5ecbfa, stop:1 #bb75f9
+        stop:0 #ff6dbd, stop:1 #ffab76
     );
 }}
 QPushButton#primaryButton:pressed {{
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:1,
-        stop:0 #2da8e0, stop:1 #9445dd
+        stop:0 #e0439a, stop:1 #e0854c
     );
 }}
 QPushButton#primaryButton:disabled {{
@@ -598,7 +612,7 @@ QComboBox, QDoubleSpinBox {{
     border-radius: 10px;
     padding: 6px 12px;
     min-height: 30px;
-    selection-background-color: rgba(56, 189, 248, 0.35);
+    selection-background-color: rgba(255, 117, 134, 0.35);
     selection-color: {C_TEXT};
 }}
 QComboBox:hover, QDoubleSpinBox:hover {{
@@ -623,7 +637,7 @@ QComboBox QAbstractItemView {{
     border-radius: 8px;
     padding: 4px;
     outline: none;
-    selection-background-color: rgba(56, 189, 248, 0.25);
+    selection-background-color: rgba(255, 117, 134, 0.25);
     selection-color: {C_TEXT};
 }}
 QDoubleSpinBox::up-button, QDoubleSpinBox::down-button {{
@@ -665,11 +679,14 @@ QCheckBox::indicator:checked {{
     border: 1px solid {C_ACCENT};
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:1,
-        stop:0 {C_ACCENT}, stop:1 {C_ACCENT_2}
+        stop:0 {C_PINK}, stop:1 {C_ORANGE}
     );
 }}
 
 /* --- slider ------------------------------------------------------------ */
+QSlider {{
+    background: transparent;
+}}
 QSlider::groove:horizontal {{
     height: 6px;
     background: {C_BORDER};
@@ -679,26 +696,18 @@ QSlider::groove:horizontal {{
 QSlider::handle:horizontal {{
     width: 20px;
     height: 20px;
-    margin: -7px 0;
-    background: qradialgradient(
-        cx:0.4, cy:0.4, radius: 0.9,
-        fx:0.4, fy:0.4,
-        stop:0 #e8f2ff, stop:0.35 {C_ACCENT}, stop:1 {C_ACCENT_2}
-    );
+    margin: -9px 0;
+    background: {C_TEXT};
     border: 2px solid {C_BG};
     border-radius: 10px;
 }}
 QSlider::handle:horizontal:hover {{
-    background: qradialgradient(
-        cx:0.4, cy:0.4, radius: 0.9,
-        fx:0.4, fy:0.4,
-        stop:0 #ffffff, stop:0.35 #5ecbfa, stop:1 #bb75f9
-    );
+    background: #ffffff;
 }}
 QSlider::sub-page:horizontal {{
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:0,
-        stop:0 {C_ACCENT}, stop:1 {C_ACCENT_2}
+        stop:0 {C_PINK}, stop:1 {C_ORANGE}
     );
     border-radius: 3px;
 }}
@@ -711,20 +720,15 @@ QSlider::handle:horizontal:disabled {{
 
 /* --- progress ----------------------------------------------------------- */
 QProgressBar {{
-    background-color: {C_CARD};
-    border: 1px solid {C_BORDER};
-    border-radius: 9px;
-    height: 18px;
-    text-align: center;
-    font-size: 11px;
-    font-weight: 600;
-    color: {C_TEXT};
+    background-color: {C_BORDER};
+    border: none;
+    border-radius: 3px;
 }}
 QProgressBar::chunk {{
-    border-radius: 8px;
+    border-radius: 3px;
     background: qlineargradient(
         x1:0, y1:0, x2:1, y2:0,
-        stop:0 {C_ACCENT}, stop:1 {C_ACCENT_2}
+        stop:0 {C_PINK}, stop:1 {C_ORANGE}
     );
 }}
 
@@ -774,11 +778,11 @@ def make_dark_palette() -> QPalette:
         QPalette.ColorRole.ButtonText: C_TEXT,
         QPalette.ColorRole.BrightText: "#ffffff",
         QPalette.ColorRole.Highlight: C_ACCENT,
-        QPalette.ColorRole.HighlightedText: "#06121f",
+        QPalette.ColorRole.HighlightedText: C_INK,
         QPalette.ColorRole.ToolTipBase: C_CARD_2,
         QPalette.ColorRole.ToolTipText: C_TEXT,
         QPalette.ColorRole.Link: C_ACCENT,
-        QPalette.ColorRole.LinkVisited: C_ACCENT_2,
+        QPalette.ColorRole.LinkVisited: C_ORANGE,
         QPalette.ColorRole.PlaceholderText: C_MUTED,
     }
     for role, color in roles.items():
@@ -826,7 +830,8 @@ class DropZone(QFrame):
         layout.setSpacing(4)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.icon_label = QLabel("🎧")
+        self.icon_label = QLabel()
+        self.icon_label.setPixmap(QIcon(resource_path("assets", "wave.svg")).pixmap(36, 36))
         self.icon_label.setObjectName("dropIcon")
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
@@ -854,12 +859,10 @@ class DropZone(QFrame):
 
     def set_loaded(self, filename: Optional[str]) -> None:
         if filename:
-            self.icon_label.setText("🎵")
             self.title_label.setText(filename)
             self.hint_label.setText("Click to choose a different file")
             self.setProperty("loaded", "true")
         else:
-            self.icon_label.setText("🎧")
             self.title_label.setText("Drop your audio or video file here")
             self.hint_label.setText(
                 "or click to browse · wav mp3 ogg flac m4a aac · mp4 mov mkv"
@@ -907,22 +910,6 @@ class PitchShifterApp(QWidget):
         titlebox.addLayout(title_row)
         titlebox.addWidget(subtitle)
         topbar.addLayout(titlebox, 1)
-
-        rightbox = QVBoxLayout()
-        rightbox.setSpacing(2)
-        rightbox.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-
-        tag = QLabel("FFMPEG · LIBROSA")
-        tag.setObjectName("topRightTag")
-        tag.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        hint = QLabel("drag & drop enabled")
-        hint.setObjectName("topRightHint")
-        hint.setAlignment(Qt.AlignmentFlag.AlignRight)
-
-        rightbox.addWidget(tag)
-        rightbox.addWidget(hint)
-        topbar.addLayout(rightbox)
 
         # --- drop zone ---
         self.drop_zone = DropZone()
@@ -1054,7 +1041,8 @@ class PitchShifterApp(QWidget):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setFixedHeight(18)
+        self.progress.setFixedHeight(6)
+        self.progress.setTextVisible(False)
 
         self.status_label = QLabel("Ready. Drop a file or click the box above.")
         self.status_label.setObjectName("statusLabel")
@@ -1194,7 +1182,7 @@ class PitchShifterApp(QWidget):
             return
         self.in_path = path
         self.drop_zone.set_loaded(os.path.basename(path))
-        self.status_label.setText("File loaded. Adjust pitch and click Export…")
+        self.status_label.setText(f"File loaded. It will be exported as {ext[1:].upper()}.")
         self.progress.setValue(0)
         self.btn_export.setEnabled(True)
 
@@ -1202,14 +1190,7 @@ class PitchShifterApp(QWidget):
         if not self.in_path:
             return
 
-        in_ext = os.path.splitext(self.in_path)[1].lower()
-        if in_ext in SUPPORTED_VIDEO_EXTS:
-            filt = "MP4 Video (*.mp4)"
-            default_suffix = ".mp4"
-        else:
-            filt = "Audio (*.wav *.mp3)"
-            default_suffix = ".wav"
-
+        default_suffix, filt = export_format(self.in_path)
         out_path, _ = QFileDialog.getSaveFileName(
             self,
             "Export processed file",
@@ -1217,6 +1198,15 @@ class PitchShifterApp(QWidget):
             filt,
         )
         if not out_path:
+            return
+
+        allowed = SUPPORTED_VIDEO_EXTS if default_suffix in SUPPORTED_VIDEO_EXTS else SUPPORTED_AUDIO_EXTS
+        if os.path.splitext(out_path)[1].lower() not in allowed:
+            out_path += default_suffix
+        if os.path.exists(out_path) and os.path.samefile(out_path, self.in_path):
+            QMessageBox.warning(
+                self, "Same file", "Choose a different name, so the original isn't overwritten."
+            )
             return
 
         semis = float(self.shift_spin.value())
@@ -1287,6 +1277,7 @@ class PitchShifterApp(QWidget):
     @Slot(int)
     def on_progress(self, v: int) -> None:
         self.progress.setValue(v)
+        self.status_label.setText(f"Processing… {v}%")
 
     @Slot(str)
     def on_done(self, out_path: str) -> None:

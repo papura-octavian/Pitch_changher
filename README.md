@@ -5,7 +5,7 @@ PitchShifter is a small desktop app (Windows & Linux) for quick pitch shifting o
 - Load **MP3 / WAV / OGG / FLAC / M4A / AAC / MP4 / MOV / MKV**
 - Shift pitch by **±24 semitones** (or **±12 tones**)
 - Make quiet tracks louder: volume in **dB** or **auto-normalize**, without clipping
-- Export as **WAV / MP3** (for audio) or **MP4** (for video, with remuxed video stream)
+- Export in the **same format you loaded**: an MP4 stays an MP4 with its picture, an MP3 stays an MP3
 - Simple, drag-and-drop friendly UI built with **PySide6**
 
 ---
@@ -17,10 +17,11 @@ PitchShifter is a small desktop app (Windows & Linux) for quick pitch shifting o
   - Switch between **Semitones** and **Tones (1 tone = 2 semitones)**
 - 🎵 **Audio formats**
   - Input: `.wav`, `.mp3`, `.ogg`, `.flac`, `.m4a`, `.aac`
-  - Output: `.wav`, `.mp3`
+  - Output: the input's format by default, or any of the formats above
+  - Tags are kept, and so is the cover art in `.mp3`, `.m4a` and `.flac`
 - 🎬 **Video formats**
   - Input: `.mp4`, `.mov`, `.mkv`
-  - Output: `.mp4` — video stream is copied; only the audio is pitch-shifted and remuxed
+  - Output: the same container (or `.mp4`) — video and subtitles are copied untouched; only the audio is re-encoded
 - 🎚 **Resampling**
   - Keep the original sample rate or convert to `44100`, `48000`, or `96000` Hz
 - 🔊 **Volume**
@@ -117,7 +118,7 @@ The **Build Installers** workflow builds the Windows installer and attaches it t
    - Positive values → higher pitch, negative → lower
    - Units: **Semitones** (±24) or **Tones** (±12, 1 tone = 2 semitones)
 3. **Set resample (optional)** — keep original or convert to 44100/48000/96000 Hz
-4. **Export** — click **Export…**, choose name and format, wait for the progress bar to finish
+4. **Export** — click **Export…**, choose a name (type another extension to convert), wait for the progress bar to finish
 
 ---
 
@@ -125,8 +126,8 @@ The **Build Installers** workflow builds the Windows installer and attaches it t
 
 - Input audio is decoded to WAV via **FFmpeg** (bundled copy preferred, PATH as fallback), then loaded with **librosa** (all channels preserved, optional resampling).
 - The whole multi-channel signal is processed with `librosa.effects.pitch_shift`.
-- Output is written with **soundfile** (WAV) or encoded to MP3 via FFmpeg (`libmp3lame`).
-- For video: FFmpeg extracts the audio → it is pitch-shifted → FFmpeg muxes it back with the original (copied) video stream into a new `.mp4`.
+- Output is written with **soundfile** (WAV) or encoded via FFmpeg (all other formats), which also copies tags and cover art.
+- For video: FFmpeg extracts the audio → it is pitch-shifted → FFmpeg muxes it back with the original (copied) video and subtitles into the same container.
 
 ---
 
